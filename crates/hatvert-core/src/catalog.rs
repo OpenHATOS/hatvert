@@ -42,6 +42,12 @@ pub struct ImageInfo {
     pub version: String,
 }
 
+impl std::fmt::Display for ImageInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.name, self.version)
+    }
+}
+
 impl From<&OsImage> for ImageInfo {
     fn from(image: &OsImage) -> Self {
         Self {
@@ -142,5 +148,6 @@ iQIzBAEBCAAdFiEET1CmEUzVxpdqfxF5ZVpLAvV3hh4FAmrllN4ACgkQZVpLAvV3
         assert_eq!(info.id, "fedora-workstation");
         assert_eq!(info.name, "Fedora Workstation");
         assert_eq!(info.version, "45");
+        assert_eq!(info.to_string(), "Fedora Workstation 45");
     }
 }
