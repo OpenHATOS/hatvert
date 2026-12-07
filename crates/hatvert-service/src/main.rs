@@ -19,6 +19,11 @@ struct State {
     jobs: jobs::Jobs,
 }
 
+/// VMs hatvert created come first, then the ones discovered running.
+fn merge(discovered: Vec<Vm>, stored: Vec<Vm>) -> Vec<Vm> {
+    stored.into_iter().chain(discovered).collect()
+}
+
 /// Ask every host's backends what is running. Failures are logged and skipped
 /// so one unreachable host or backend doesn't hide the rest.
 async fn collect_vms(state: &State) -> Vec<Vm> {
@@ -35,7 +40,11 @@ async fn collect_vms(state: &State) -> Vec<Vm> {
             }
         }
     }
-    vms
+    let stored = hatvert_core::store::list(&hatvert_core::store::root()).unwrap_or_else(|e| {
+        warn!("reading the VM store: {e}");
+        Vec::new()
+    });
+    merge(vms, stored)
 }
 
 async fn handle(state: &State, req: Request) -> Response {
@@ -113,5 +122,41 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hatvert_core::model::{Arch, BackendKind, HostId, VmId, VmSpec, VmState};
+
+    fn vm(id: &str) -> Vm {
+        Vm {
+            id: VmId(id.to_owned()),
+            host: HostId::local(),
+            spec: VmSpec {
+                name: id.to_owned(),
+                backend: BackendKind::AppleVirtualization,
+                arch: Arch::Aarch64,
+                cpus: 2,
+                memory_mib: 2048,
+                disk: String::new(),
+                cdrom: None,
+            },
+            state: VmState::Running,
+        }
+    }
+
+    #[test]
+    fn merge_lists_stored_vms_first_then_discovered_in_order() {
+        let merged = merge(vec![vm("d1"), vm("d2")], vec![vm("s1"), vm("s2")]);
+        let ids: Vec<_> = merged.iter().map(|v| v.id.0.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2", "d1", "d2"]);
+    }
+
+    #[test]
+    fn merge_with_nothing_stored_is_just_the_discovered_vms() {
+        assert_eq!(merge(vec![vm("d1")], vec![]).len(), 1);
+        assert!(merge(vec![], vec![]).is_empty());
     }
 }
