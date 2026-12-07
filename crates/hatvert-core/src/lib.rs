@@ -10,8 +10,11 @@ pub mod backend;
 pub mod catalog;
 pub mod client;
 pub mod error;
+pub mod images;
 pub mod model;
 pub mod protocol;
+#[cfg(any(test, feature = "testserver"))]
+pub mod testserver;
 pub mod transport;
 
 pub use error::{Error, Result};
