@@ -13,7 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["process", "io-util", "net", "rt", "macros", "time"] }
-tracing = "0.1"
 
 [lints]
 workspace = true
