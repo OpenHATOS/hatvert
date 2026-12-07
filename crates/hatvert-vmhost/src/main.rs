@@ -118,7 +118,8 @@ mod mac {
         store::write_status(dir, &HelperStatus::Starting).map_err(|e| e.to_string())?;
 
         let configuration = config::build(&stored)?;
-        unsafe { configuration.validateWithError() }.map_err(|e| config::describe(&e))?;
+        unsafe { configuration.validateWithError() }
+            .map_err(|e| config::with_signing_hint(&config::describe(&e)))?;
         let vm = unsafe {
             VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &configuration)
         };

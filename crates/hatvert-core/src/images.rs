@@ -90,15 +90,31 @@ pub async fn ensure_cached_with(
         .read_timeout(READ_TIMEOUT)
         .build()
         .map_err(|e| Error::Download(describe(&e)))?;
-    let checksum_text = fetch_text(&client, &src.checksum_url).await?;
-    let expected = parse_checksum(&checksum_text, &src.filename).ok_or_else(|| {
-        Error::Download(format!("no SHA256 for {} in {}", src.filename, src.checksum_url))
-    })?;
+    let sidecar = dir.join(format!("{}.sha256", src.filename));
+    let expected = match fetch_text(&client, &src.checksum_url).await {
+        Ok(text) => parse_checksum(&text, &src.filename).ok_or_else(|| {
+            Error::Download(format!("no SHA256 for {} in {}", src.filename, src.checksum_url))
+        })?,
+        Err(e) => {
+            // Offline: a cached image can still be checked against the digest
+            // recorded when it was first verified.
+            let recorded = match tokio::fs::read_to_string(&sidecar).await {
+                Ok(d) if final_path.exists() => d.trim().to_owned(),
+                _ => return Err(e),
+            };
+            progress(Phase::Verifying, 0, tokio::fs::metadata(&final_path).await?.len());
+            if hash_file(&final_path).await?.0 == recorded {
+                return Ok(final_path);
+            }
+            return Err(e);
+        }
+    };
 
     if final_path.exists() {
         let size = tokio::fs::metadata(&final_path).await?.len();
         progress(Phase::Verifying, 0, size);
         if hash_file(&final_path).await?.0 == expected {
+            let _ = tokio::fs::write(&sidecar, &expected).await;
             return Ok(final_path);
         }
         tokio::fs::remove_file(&final_path).await?;
@@ -130,6 +146,7 @@ pub async fn ensure_cached_with(
     match download(&client, src, &part_path, total, &progress, tuning).await {
         Ok(actual) if actual == expected => {
             tokio::fs::rename(&part_path, &final_path).await?;
+            let _ = tokio::fs::write(&sidecar, &expected).await;
             Ok(final_path)
         }
         Ok(_) => {
@@ -367,6 +384,30 @@ mod tests {
         ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap();
         ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap();
         assert_eq!(server.hits("GET", "/test.iso"), 1);
+    }
+
+    #[tokio::test]
+    async fn cached_image_is_usable_without_network() {
+        let server = healthy().await;
+        let dir = tempfile::tempdir().unwrap();
+        ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap();
+        let mut offline = src(&server);
+        offline.checksum_url = "http://127.0.0.1:1/CHECKSUM".to_owned();
+        offline.iso_url = "http://127.0.0.1:1/test.iso".to_owned();
+        let path = ensure_cached(&offline, dir.path(), no_progress).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body());
+    }
+
+    #[tokio::test]
+    async fn offline_cache_hit_still_rejects_a_corrupt_file() {
+        let server = healthy().await;
+        let dir = tempfile::tempdir().unwrap();
+        ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap();
+        std::fs::write(dir.path().join(NAME), b"tampered").unwrap();
+        let mut offline = src(&server);
+        offline.checksum_url = "http://127.0.0.1:1/CHECKSUM".to_owned();
+        offline.iso_url = "http://127.0.0.1:1/test.iso".to_owned();
+        assert!(ensure_cached(&offline, dir.path(), no_progress).await.is_err());
     }
 
     #[tokio::test]

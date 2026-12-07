@@ -156,7 +156,7 @@ pub fn list(root: &Path) -> Result<Vec<Vm>> {
     let mut vms: Vec<Vm> = entries
         .filter_map(|entry| load(&entry.ok()?.path()).ok())
         .map(|stored| {
-            let alive = read_pid(&stored.dir).is_some_and(pid_alive);
+            let alive = read_pid(&stored.dir).is_some_and(helper_alive);
             Vm {
                 id: stored.id,
                 host: HostId::local(),
@@ -198,7 +198,33 @@ pub fn read_pid(dir: &Path) -> Option<u32> {
     std::fs::read_to_string(dir.join("vm.pid")).ok()?.trim().parse().ok()
 }
 
+/// File name of the per-VM helper executable.
+pub const HELPER_NAME: &str = "hatvert-vmhost";
+
+/// Is `pid` alive *and* a helper? After a reboot or pid wrap an unrelated
+/// process can hold the recorded pid.
+pub fn helper_alive(pid: u32) -> bool {
+    pid_alive(pid) && exe_name(pid).as_deref() == Some(HELPER_NAME)
+}
+
+#[cfg(target_os = "macos")]
+fn exe_name(pid: u32) -> Option<String> {
+    let mut buf = [0u8; 4096]; // PROC_PIDPATHINFO_MAXSIZE
+    let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let path = std::str::from_utf8(buf.get(..usize::try_from(n).ok().filter(|n| *n > 0)?)?).ok()?;
+    Some(Path::new(path).file_name()?.to_str()?.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exe_name(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(exe.file_name()?.to_str()?.to_owned())
+}
+
 pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false; // kill(0, _) addresses our own process group
+    }
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
     // Signal 0 only checks existence; EPERM still means the process exists.
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
@@ -270,8 +296,15 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
+    /// A live process whose executable is named like the helper.
+    fn fake_helper(dir: &Path) -> std::process::Child {
+        let exe = dir.join(HELPER_NAME);
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        std::process::Command::new(&exe).arg("30").spawn().unwrap()
+    }
+
     #[test]
-    fn list_reports_stopped_without_pid_and_running_with_live_pid() {
+    fn list_reports_stopped_without_pid_and_running_with_the_helper_alive() {
         let root = tempfile::tempdir().unwrap();
         let vm = make(root.path(), "fedora").unwrap();
         let listed = list(root.path()).unwrap();
@@ -280,11 +313,28 @@ mod tests {
         assert_eq!(listed[0].host, crate::model::HostId::local());
         assert_eq!(listed[0].state, VmState::Stopped);
 
-        write_pid(&vm.dir, std::process::id()).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let mut helper = fake_helper(bin.path());
+        write_pid(&vm.dir, helper.id()).unwrap();
         assert_eq!(list(root.path()).unwrap()[0].state, VmState::Running);
+        helper.kill().unwrap();
+        helper.wait().unwrap();
 
         write_pid(&vm.dir, 0x7fff_fff0).unwrap(); // no such process
         assert_eq!(list(root.path()).unwrap()[0].state, VmState::Stopped);
+    }
+
+    #[test]
+    fn a_recycled_pid_belonging_to_another_program_is_not_running() {
+        let root = tempfile::tempdir().unwrap();
+        let vm = make(root.path(), "fedora").unwrap();
+        write_pid(&vm.dir, std::process::id()).unwrap(); // alive, but not the helper
+        assert_eq!(list(root.path()).unwrap()[0].state, VmState::Stopped);
+    }
+
+    #[test]
+    fn pid_zero_is_never_alive() {
+        assert!(!pid_alive(0));
     }
 
     #[test]

@@ -76,15 +76,18 @@ async fn serve(stream: TcpStream, state: &State) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
-        let resp = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => handle(state, req).await,
-            Err(e) => Response::Error {
-                message: format!("bad request: {e}"),
-            },
+        // Anything that isn't a request (an HTTP header from a web page, say)
+        // ends the conversation instead of being skipped over.
+        let (resp, keep_going) = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => (handle(state, req).await, true),
+            Err(e) => (Response::Error { message: format!("bad request: {e}") }, false),
         };
         let mut out = serde_json::to_vec(&resp)?;
         out.push(b'\n');
         write.write_all(&out).await?;
+        if !keep_going {
+            break;
+        }
     }
     Ok(())
 }
@@ -152,6 +155,29 @@ mod tests {
         let merged = merge(vec![vm("d1"), vm("d2")], vec![vm("s1"), vm("s2")]);
         let ids: Vec<_> = merged.iter().map(|v| v.id.0.as_str()).collect();
         assert_eq!(ids, ["s1", "s2", "d1", "d2"]);
+    }
+
+    #[tokio::test]
+    async fn connection_is_closed_after_the_first_unparseable_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state: &'static State =
+            Box::leak(Box::new(State { hosts: vec![Host::local()], jobs: jobs::Jobs::default() }));
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = serve(stream, state).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // What a browser's fetch() sends: HTTP headers, then a body that parses.
+        client
+            .write_all(b"POST / HTTP/1.1\r\n{\"type\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap(); // returns only at EOF
+        assert_eq!(reply.lines().count(), 1, "{reply}");
+        assert!(reply.contains("bad request"), "{reply}");
     }
 
     #[test]

@@ -149,6 +149,15 @@ pub fn describe(e: &NSError) -> String {
     e.localizedDescription().to_string()
 }
 
+/// Validation fails for an unsigned helper with only Apple's wording, which
+/// doesn't say what to do. Point at the signing step.
+pub fn with_signing_hint(message: &str) -> String {
+    format!(
+        "{message}. If the helper isn't signed with the com.apple.security.virtualization \
+         entitlement, run contrib/macos/sign.sh on it (see docs/mac.md)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +170,13 @@ mod tests {
         std::fs::write(&iso, vec![0u8; 1 << 20]).unwrap();
         let vm = store::create(root.path(), "fedora", 1, 4, 8192, &iso).unwrap();
         (root, vm)
+    }
+
+    #[test]
+    fn validation_failure_points_at_the_signing_step() {
+        let msg = with_signing_hint("The virtual machine configuration is invalid");
+        assert!(msg.starts_with("The virtual machine configuration is invalid"));
+        assert!(msg.contains("contrib/macos/sign.sh"), "{msg}");
     }
 
     // Validation (`validateWithError`) needs the virtualization entitlement, so
