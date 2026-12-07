@@ -34,6 +34,11 @@ cargo build -p hatvert-gui   # GUI (not a default member; pulls in the Iced/wgpu
 cargo test
 ```
 
+## Run the service automatically (macOS)
+
+`contrib/launchd/install.sh` installs `hatvertd` as a launchd agent that starts at login. See
+[docs/mac.md](docs/mac.md) for install, update and removal.
+
 ## Try it
 
 ```sh
