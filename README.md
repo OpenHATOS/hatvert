@@ -29,8 +29,8 @@ so remote Apple hosts are meant to run `hatvertd` themselves rather than be driv
 ## Build
 
 ```sh
-cargo build                  # core, cli, service
-cargo build -p hatvert-gui   # GUI (not a default member; pulls in the Iced/wgpu stack)
+cargo build                  # everything, including the GUI (pulls in the Iced/wgpu stack)
+cargo build -p hatvert-service -p hatvert-cli   # headless: no GUI or graphics libraries
 cargo test
 ```
 
