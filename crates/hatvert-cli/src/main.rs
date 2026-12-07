@@ -71,6 +71,10 @@ async fn main() -> Result<()> {
                 println!("{}\t{}\t{}\t{}", vm.host, vm.id, vm.spec.backend, vm.state);
             }
         }
+        // Only produced by requests the CLI doesn't send yet (Task 9).
+        Response::Images { .. } | Response::Job { .. } | Response::JobState { .. } => {
+            bail!("unexpected response from the service")
+        }
         Response::Error { message } => bail!(message),
     }
     Ok(())

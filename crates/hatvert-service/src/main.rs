@@ -1,7 +1,10 @@
 //! `hatvertd`: owns host and VM state and serves the CLI and GUI.
 
 use anyhow::Result;
+
+mod jobs;
 use hatvert_core::backend::Hypervisor;
+use hatvert_core::catalog;
 use hatvert_core::backend::apple::AppleVirtualizationBackend;
 use hatvert_core::model::{Host, HostKind, Vm};
 use hatvert_core::protocol::{DEFAULT_ADDR, Request, Response};
@@ -13,6 +16,7 @@ use tracing::{info, warn};
 /// Configured hosts. Persistence lands here.
 struct State {
     hosts: Vec<Host>,
+    jobs: jobs::Jobs,
 }
 
 /// Ask every host's backends what is running. Failures are logged and skipped
@@ -44,6 +48,17 @@ async fn handle(state: &State, req: Request) -> Response {
         },
         Request::ListVms => Response::Vms {
             vms: collect_vms(state).await,
+        },
+        Request::ListImages => Response::Images {
+            images: catalog::all().iter().map(Into::into).collect(),
+        },
+        Request::CreateVm(req) => match state.jobs.start(req, jobs::JobEnv::from_system()).await {
+            Ok(id) => Response::Job { id },
+            Err(e) => Response::Error { message: e.to_string() },
+        },
+        Request::GetJob { id } => match state.jobs.get(&id) {
+            Some(status) => Response::JobState { status },
+            None => Response::Error { message: "unknown job".to_owned() },
         },
     }
 }
@@ -80,6 +95,7 @@ async fn main() -> Result<()> {
 
     let state: &'static State = Box::leak(Box::new(State {
         hosts: vec![Host::local()],
+        jobs: jobs::Jobs::default(),
     }));
 
     loop {
