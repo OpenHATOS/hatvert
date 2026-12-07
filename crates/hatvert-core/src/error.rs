@@ -20,6 +20,9 @@ pub enum Error {
     #[error("backend `{backend}` is not available on this host: {reason}")]
     BackendUnavailable { backend: &'static str, reason: String },
 
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("download failed: {0}")]
     Download(String),
 
