@@ -80,8 +80,13 @@ impl App {
                 .iter()
                 .fold(column![text("Virtual machines").size(20)].spacing(4), |col, vm| {
                     col.push(text(format!(
-                        "{} on {}: {} [{}]",
-                        vm.spec.name, vm.host, vm.state, vm.spec.backend
+                        "{} on {}: {} [{}] {} vCPU, {} MiB",
+                        vm.spec.name,
+                        vm.host,
+                        vm.state,
+                        vm.spec.backend,
+                        vm.spec.cpus,
+                        vm.spec.memory_mib
                     )))
                 })
         };

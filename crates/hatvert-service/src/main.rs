@@ -1,19 +1,40 @@
 //! `hatvertd`: owns host and VM state and serves the CLI and GUI.
 
 use anyhow::Result;
-use hatvert_core::model::{Host, Vm};
+use hatvert_core::backend::Hypervisor;
+use hatvert_core::backend::apple::AppleVirtualizationBackend;
+use hatvert_core::model::{Host, HostKind, Vm};
 use hatvert_core::protocol::{DEFAULT_ADDR, Request, Response};
+use hatvert_core::transport::transport_for;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
-/// In-memory state for now. Persistence and per-host backend polling land here.
+/// Configured hosts. Persistence lands here.
 struct State {
     hosts: Vec<Host>,
-    vms: Vec<Vm>,
 }
 
-fn handle(state: &State, req: Request) -> Response {
+/// Ask every host's backends what is running. Failures are logged and skipped
+/// so one unreachable host or backend doesn't hide the rest.
+async fn collect_vms(state: &State) -> Vec<Vm> {
+    let mut vms = Vec::new();
+    for host in &state.hosts {
+        // Only the local Mac is probed for now. Remote hosts need their OS
+        // detected first; QEMU listing needs a state directory.
+        if matches!(host.kind, HostKind::Local) && cfg!(target_os = "macos") {
+            let apple =
+                AppleVirtualizationBackend::new(transport_for(&host.kind), host.id.clone());
+            match apple.list().await {
+                Ok(found) => vms.extend(found),
+                Err(e) => warn!("apple-virtualization on {}: {e}", host.id),
+            }
+        }
+    }
+    vms
+}
+
+async fn handle(state: &State, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -22,7 +43,7 @@ fn handle(state: &State, req: Request) -> Response {
             hosts: state.hosts.clone(),
         },
         Request::ListVms => Response::Vms {
-            vms: state.vms.clone(),
+            vms: collect_vms(state).await,
         },
     }
 }
@@ -32,7 +53,7 @@ async fn serve(stream: TcpStream, state: &State) -> Result<()> {
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
         let resp = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => handle(state, req),
+            Ok(req) => handle(state, req).await,
             Err(e) => Response::Error {
                 message: format!("bad request: {e}"),
             },
@@ -59,7 +80,6 @@ async fn main() -> Result<()> {
 
     let state: &'static State = Box::leak(Box::new(State {
         hosts: vec![Host::local()],
-        vms: Vec::new(),
     }));
 
     loop {

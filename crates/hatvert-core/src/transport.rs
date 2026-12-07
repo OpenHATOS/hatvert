@@ -54,6 +54,13 @@ pub trait Transport: Send + Sync {
     async fn run(&self, cmd: &CommandSpec) -> Result<Output>;
 }
 
+#[async_trait]
+impl Transport for Box<dyn Transport> {
+    async fn run(&self, cmd: &CommandSpec) -> Result<Output> {
+        (**self).run(cmd).await
+    }
+}
+
 /// Runs commands on this machine.
 #[derive(Debug, Default, Clone)]
 pub struct LocalTransport;
