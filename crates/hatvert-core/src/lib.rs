@@ -7,6 +7,7 @@
 //! - [`protocol`] / [`client`]: how the CLI and GUI talk to the service.
 
 pub mod backend;
+pub mod catalog;
 pub mod client;
 pub mod error;
 pub mod model;
