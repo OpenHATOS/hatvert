@@ -13,14 +13,19 @@ pub enum Route {
     /// Serve the whole body.
     Body(Vec<u8>),
     /// Promise the whole body in `Content-Length`, send only `send` bytes, then
-    /// close the connection.
+    /// close the connection. Every response is cut short.
     Truncated { body: Vec<u8>, send: usize },
+    /// Like `Truncated`, but only the first GET is cut short; later ones are
+    /// served in full (and honour `Range`).
+    TruncateFirst { body: Vec<u8>, send: usize },
 }
 
 #[derive(Default)]
 struct State {
     routes: Mutex<HashMap<String, Route>>,
     hits: Mutex<HashMap<(String, String), usize>>,
+    bytes_sent: Mutex<HashMap<String, usize>>,
+    ignore_ranges: std::sync::atomic::AtomicBool,
 }
 
 pub struct TestServer {
@@ -57,12 +62,21 @@ impl TestServer {
                         parts.next().unwrap_or_default().to_owned(),
                         parts.next().unwrap_or_default().to_owned(),
                     );
-                    *state
-                        .hits
-                        .lock()
-                        .unwrap()
-                        .entry((method.clone(), path.clone()))
-                        .or_default() += 1;
+                    let hit = {
+                        let mut hits = state.hits.lock().unwrap();
+                        let count = hits.entry((method.clone(), path.clone())).or_default();
+                        *count += 1;
+                        *count
+                    };
+                    let range_start = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        value.trim().strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok()
+                    });
+                    let range_start = range_start
+                        .filter(|_| !state.ignore_ranges.load(std::sync::atomic::Ordering::Relaxed));
 
                     let route = state.routes.lock().unwrap().get(&path).cloned();
                     let Some(route) = route else {
@@ -71,20 +85,35 @@ impl TestServer {
                             .await;
                         return;
                     };
-                    let (body, send) = match route {
-                        Route::Body(body) => {
-                            let n = body.len();
-                            (body, n)
+                    let (body, cut) = match route {
+                        Route::Body(body) => (body, None),
+                        Route::Truncated { body, send } => (body, Some(send)),
+                        Route::TruncateFirst { body, send } => {
+                            (body, (method == "GET" && hit == 1).then_some(send))
                         }
-                        Route::Truncated { body, send } => (body, send),
                     };
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
+                    let start = range_start.unwrap_or(0).min(body.len());
+                    let remaining = &body[start..];
+                    let header = if range_start.is_some() {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            remaining.len(),
+                            start,
+                            body.len().saturating_sub(1),
+                            body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    };
                     let _ = stream.write_all(header.as_bytes()).await;
                     if method != "HEAD" {
-                        let _ = stream.write_all(&body[..send]).await;
+                        let payload = if range_start.is_some() { remaining } else { &body[..] };
+                        let send = cut.map_or(payload.len(), |n| n.min(payload.len()));
+                        let _ = stream.write_all(&payload[..send]).await;
+                        *state.bytes_sent.lock().unwrap().entry(path).or_default() += send;
                     }
                     let _ = stream.shutdown().await;
                 });
@@ -100,6 +129,16 @@ impl TestServer {
     /// Replace (or add) what a path serves.
     pub fn set_route(&self, path: &str, route: Route) {
         self.state.routes.lock().unwrap().insert(path.to_owned(), route);
+    }
+
+    /// Make the server answer `Range` requests with the whole body (status 200).
+    pub fn ignore_ranges(&self) {
+        self.state.ignore_ranges.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Total body bytes written for `path` across all requests.
+    pub fn bytes_sent(&self, path: &str) -> usize {
+        self.state.bytes_sent.lock().unwrap().get(path).copied().unwrap_or(0)
     }
 
     /// How many requests of `method` arrived for `path`.

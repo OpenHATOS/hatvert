@@ -1,12 +1,18 @@
 //! Downloading and caching installer images.
+//!
+//! Mirrors drop long downloads, so a transfer is resumable: the partial file
+//! (`<name>.part`) is kept and continued with `Range` requests, and only a
+//! complete file whose SHA-256 matches the published checksum is renamed into
+//! place.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::catalog::{ImageSource, parse_checksum};
 use crate::error::{Error, Result};
@@ -16,6 +22,24 @@ pub enum Phase {
     Downloading,
     Verifying,
 }
+
+/// How hard to try before giving up on a flaky transfer.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Consecutive attempts that make no progress before failing.
+    pub max_attempts: u32,
+    /// Wait after a failed attempt; grows with each consecutive failure.
+    pub backoff: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self { max_attempts: 10, backoff: Duration::from_secs(2) }
+    }
+}
+
+/// A connection that delivers nothing for this long counts as dropped.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where downloaded installer images are kept.
 pub fn cache_dir() -> PathBuf {
@@ -39,15 +63,16 @@ pub async fn ensure_cached(
     dir: &Path,
     progress: impl Fn(Phase, u64, u64) + Send + Sync,
 ) -> Result<PathBuf> {
-    ensure_cached_with(src, dir, progress, &free_space).await
+    ensure_cached_with(src, dir, progress, &free_space, Tuning::default()).await
 }
 
-/// [`ensure_cached`] with the free-space probe injectable for tests.
+/// [`ensure_cached`] with the free-space probe and retry policy injectable.
 pub async fn ensure_cached_with(
     src: &ImageSource,
     dir: &Path,
     progress: impl Fn(Phase, u64, u64) + Send + Sync,
     free: &(dyn Fn(&Path) -> u64 + Sync),
+    tuning: Tuning,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let final_path = dir.join(&src.filename);
@@ -61,7 +86,10 @@ pub async fn ensure_cached_with(
     };
     let _guard = lock.lock().await;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .map_err(|e| Error::Download(describe(&e)))?;
     let checksum_text = fetch_text(&client, &src.checksum_url).await?;
     let expected = parse_checksum(&checksum_text, &src.filename).ok_or_else(|| {
         Error::Download(format!("no SHA256 for {} in {}", src.filename, src.checksum_url))
@@ -70,12 +98,11 @@ pub async fn ensure_cached_with(
     if final_path.exists() {
         let size = tokio::fs::metadata(&final_path).await?.len();
         progress(Phase::Verifying, 0, size);
-        if hash_file(&final_path).await? == expected {
+        if hash_file(&final_path).await?.0 == expected {
             return Ok(final_path);
         }
         tokio::fs::remove_file(&final_path).await?;
     }
-    let _ = tokio::fs::remove_file(&part_path).await;
 
     // Read the header itself: for a HEAD response `content_length()` reports
     // the (empty) body, not the advertised size.
@@ -84,64 +111,144 @@ pub async fn ensure_cached_with(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| Error::Download(e.to_string()))?;
+        .map_err(|e| Error::Download(describe(&e)))?;
     let total = head
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| Error::Download("server did not report the image size".to_owned()))?;
+
+    // Only the bytes still missing need room.
+    let have = tokio::fs::metadata(&part_path).await.map_or(0, |m| m.len());
+    let needed = total.saturating_sub(have);
     let available = free(dir);
-    if available < total {
-        return Err(Error::InsufficientSpace { needed: total, available });
+    if available < needed {
+        return Err(Error::InsufficientSpace { needed, available });
     }
 
-    match download(&client, src, &part_path, total, &progress).await {
+    match download(&client, src, &part_path, total, &progress, tuning).await {
         Ok(actual) if actual == expected => {
             tokio::fs::rename(&part_path, &final_path).await?;
             Ok(final_path)
         }
         Ok(_) => {
+            // The bytes are wrong, including any prefix we resumed from.
             let _ = tokio::fs::remove_file(&part_path).await;
             Err(Error::ChecksumMismatch { file: src.filename.clone() })
         }
         Err(e) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            // Keep a non-empty partial so the next call resumes it.
+            if tokio::fs::metadata(&part_path).await.map_or(true, |m| m.len() == 0) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+            }
             Err(e)
         }
     }
 }
 
-/// Stream the image to `part_path`, returning its SHA-256 (lowercase hex).
+/// Fetch the image into `part_path` (resuming what is already there), and
+/// return the SHA-256 (lowercase hex) of the complete file.
 async fn download(
     client: &reqwest::Client,
     src: &ImageSource,
     part_path: &Path,
     total: u64,
     progress: &(impl Fn(Phase, u64, u64) + Send + Sync),
+    tuning: Tuning,
 ) -> Result<String> {
-    let response = client
-        .get(&src.iso_url)
+    let (mut done, mut hasher) = match hash_file(part_path).await {
+        Ok((_, len, hasher)) if len <= total => (len, hasher),
+        _ => {
+            let _ = tokio::fs::remove_file(part_path).await;
+            (0, Sha256::new())
+        }
+    };
+    progress(Phase::Downloading, done, total);
+
+    let mut failures = 0u32;
+    while done < total {
+        let before = done;
+        let outcome = attempt(client, src, part_path, total, &mut done, &mut hasher, progress).await;
+        if done > before {
+            failures = 0;
+        }
+        if let Err(e) = outcome {
+            failures += 1;
+            if failures >= tuning.max_attempts {
+                return Err(e);
+            }
+            tokio::time::sleep(tuning.backoff * failures).await;
+        } else if done == before {
+            failures += 1;
+            if failures >= tuning.max_attempts {
+                return Err(Error::Download("the server stopped sending data".to_owned()));
+            }
+        }
+    }
+    if done > total {
+        return Err(Error::Download(format!("got {done} bytes, expected {total}")));
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
+/// One request: continue from `*done`, appending to the partial file.
+async fn attempt(
+    client: &reqwest::Client,
+    src: &ImageSource,
+    part_path: &Path,
+    total: u64,
+    done: &mut u64,
+    hasher: &mut Sha256,
+    progress: &(impl Fn(Phase, u64, u64) + Send + Sync),
+) -> Result<()> {
+    let mut request = client.get(&src.iso_url);
+    if *done > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={}-", *done));
+    }
+    let response = request
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| Error::Download(e.to_string()))?;
-    let mut file = tokio::fs::File::create(part_path).await?;
-    let mut hasher = Sha256::new();
-    let mut done = 0u64;
+        .map_err(|e| Error::Download(describe(&e)))?;
+
+    let mut file = match (*done > 0, response.status()) {
+        (true, reqwest::StatusCode::PARTIAL_CONTENT) => {
+            let starts_here = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with(&format!("bytes {}-", *done)));
+            if !starts_here {
+                return Err(Error::Download("server resumed at the wrong offset".to_owned()));
+            }
+            tokio::fs::OpenOptions::new().append(true).open(part_path).await?
+        }
+        (true, _) => {
+            // The server ignored the Range header and is sending everything.
+            *done = 0;
+            *hasher = Sha256::new();
+            tokio::fs::File::create(part_path).await?
+        }
+        (false, _) => tokio::fs::File::create(part_path).await?,
+    };
+
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Error::Download(e.to_string()))?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                let _ = file.flush().await;
+                return Err(Error::Download(describe(&e)));
+            }
+        };
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
-        done += chunk.len() as u64;
-        progress(Phase::Downloading, done, total);
+        *done += chunk.len() as u64;
+        progress(Phase::Downloading, *done, total);
     }
     file.flush().await?;
-    if done != total {
-        return Err(Error::Download(format!("got {done} of {total} bytes")));
-    }
-    Ok(to_hex(&hasher.finalize()))
+    Ok(())
 }
 
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
@@ -150,16 +257,18 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| Error::Download(e.to_string()))?
+        .map_err(|e| Error::Download(describe(&e)))?
         .text()
         .await
-        .map_err(|e| Error::Download(e.to_string()))
+        .map_err(|e| Error::Download(describe(&e)))
 }
 
-async fn hash_file(path: &Path) -> Result<String> {
-    use tokio::io::AsyncReadExt;
+/// SHA-256 (hex) of a file, its length, and the hasher state so a resumed
+/// download can keep feeding it.
+async fn hash_file(path: &Path) -> Result<(String, u64, Sha256)> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
+    let mut len = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = file.read(&mut buf).await?;
@@ -167,8 +276,25 @@ async fn hash_file(path: &Path) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+        len += n as u64;
     }
-    Ok(to_hex(&hasher.finalize()))
+    Ok((to_hex(&hasher.clone().finalize()), len, hasher))
+}
+
+/// An error and its causes, joined: reqwest's own message is often just
+/// "error decoding response body" with the real reason one level down.
+fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 fn free_space(dir: &Path) -> u64 {
@@ -254,18 +380,78 @@ mod tests {
         assert!(!dir.path().join("test.iso.part").exists());
     }
 
-    #[tokio::test]
-    async fn interrupted_download_leaves_no_valid_file_and_retry_works() {
-        let server = healthy().await;
-        server.set_route("/test.iso", Route::Truncated { body: body(), send: 100_000 });
-        let dir = tempfile::tempdir().unwrap();
-        let err = ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap_err();
-        assert!(matches!(err, Error::Download(_)), "{err:?}");
-        assert!(!dir.path().join(NAME).exists());
-        assert!(!dir.path().join("test.iso.part").exists());
+    fn tuning(max_attempts: u32) -> Tuning {
+        Tuning { max_attempts, backoff: std::time::Duration::from_millis(1) }
+    }
 
-        server.set_route("/test.iso", Route::Body(body()));
-        let path = ensure_cached(&src(&server), dir.path(), no_progress).await.unwrap();
+    async fn run(server: &TestServer, dir: &Path, t: Tuning) -> Result<PathBuf> {
+        ensure_cached_with(&src(server), dir, no_progress, &|_| u64::MAX, t).await
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_keeps_the_partial_but_never_a_final_file() {
+        let server = healthy().await;
+        server.set_route("/test.iso", Route::TruncateFirst { body: body(), send: 100_000 });
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(&server, dir.path(), tuning(1)).await.unwrap_err();
+        let Error::Download(message) = &err else { panic!("{err:?}") };
+        // The message must carry the underlying cause, not just reqwest's wrapper.
+        assert!(message.contains("end of file before message length reached"), "{message}");
+        assert!(!dir.path().join(NAME).exists());
+        assert_eq!(std::fs::metadata(dir.path().join("test.iso.part")).unwrap().len(), 100_000);
+
+        // The next call picks up where the last one stopped.
+        let path = run(&server, dir.path(), tuning(1)).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body());
+        assert_eq!(server.bytes_sent("/test.iso"), 300_000, "only the missing bytes are fetched");
+        assert!(!dir.path().join("test.iso.part").exists());
+    }
+
+    #[tokio::test]
+    async fn retries_and_resumes_within_a_single_call() {
+        let server = healthy().await;
+        server.set_route("/test.iso", Route::TruncateFirst { body: body(), send: 100_000 });
+        let dir = tempfile::tempdir().unwrap();
+        let path = run(&server, dir.path(), tuning(3)).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body());
+        assert_eq!(server.hits("GET", "/test.iso"), 2);
+        assert_eq!(server.bytes_sent("/test.iso"), 300_000);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_max_attempts_without_progress() {
+        let server = healthy().await;
+        server.set_route("/test.iso", Route::Truncated { body: body(), send: 0 });
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(&server, dir.path(), tuning(3)).await.unwrap_err();
+        assert!(matches!(err, Error::Download(_)), "{err:?}");
+        assert_eq!(server.hits("GET", "/test.iso"), 3);
+        assert!(!dir.path().join(NAME).exists());
+        assert!(!dir.path().join("test.iso.part").exists(), "an empty partial is not worth keeping");
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_restarts_from_scratch() {
+        let server = healthy().await;
+        server.set_route("/test.iso", Route::TruncateFirst { body: body(), send: 100_000 });
+        server.ignore_ranges();
+        let dir = tempfile::tempdir().unwrap();
+        let path = run(&server, dir.path(), tuning(3)).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body());
+        assert_eq!(server.bytes_sent("/test.iso"), 100_000 + 300_000);
+    }
+
+    #[tokio::test]
+    async fn corrupt_partial_is_detected_and_removed() {
+        let server = healthy().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test.iso.part"), vec![9u8; 1000]).unwrap();
+        let err = run(&server, dir.path(), tuning(1)).await.unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+        assert!(!dir.path().join("test.iso.part").exists());
+        assert!(!dir.path().join(NAME).exists());
+        // And the next attempt starts clean and succeeds.
+        let path = run(&server, dir.path(), tuning(1)).await.unwrap();
         assert_eq!(std::fs::read(path).unwrap(), body());
     }
 
@@ -296,7 +482,7 @@ mod tests {
     async fn insufficient_space_fails_before_downloading() {
         let server = healthy().await;
         let dir = tempfile::tempdir().unwrap();
-        let err = ensure_cached_with(&src(&server), dir.path(), no_progress, &|_| 1_000)
+        let err = ensure_cached_with(&src(&server), dir.path(), no_progress, &|_| 1_000, tuning(1))
             .await
             .unwrap_err();
         assert!(
