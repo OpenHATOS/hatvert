@@ -13,6 +13,7 @@ A cross-platform tool for managing VMs across multiple hosts and hypervisors.
 | `hatvert-service` | `hatvertd` | Owns host and VM state; serves JSON lines on `127.0.0.1:7878` |
 | `hatvert-cli` | `hatvert` | Command-line client for the service |
 | `hatvert-gui` | `hatvert-gui` | [Iced](https://iced.rs) desktop client for the service |
+| `hatvert-vmhost` | `hatvert-vmhost` | macOS helper that owns one VM and shows its window (started by the service) |
 
 ## Design
 
@@ -29,8 +30,8 @@ so remote Apple hosts are meant to run `hatvertd` themselves rather than be driv
 ## Build
 
 ```sh
-cargo build                  # core, cli, service
-cargo build -p hatvert-gui   # GUI (not a default member; pulls in the Iced/wgpu stack)
+cargo build                  # everything, including the GUI (pulls in the Iced/wgpu stack)
+cargo build -p hatvert-service -p hatvert-cli   # headless: no GUI or graphics libraries
 cargo test
 ```
 
@@ -38,6 +39,12 @@ cargo test
 
 `contrib/launchd/install.sh` installs `hatvertd` as a launchd agent that starts at login. See
 [docs/mac.md](docs/mac.md) for install, update and removal.
+
+## Create a VM (macOS)
+
+Click **New VM** in the GUI (or run `hatvert vm create`), pick Fedora Workstation and answer a couple
+of questions. hatvert downloads the installer ISO if it isn't cached, then boots the VM from it in its
+own window. Needs the installed, signed helper; see [docs/mac.md](docs/mac.md#creating-vms).
 
 ## Try it
 

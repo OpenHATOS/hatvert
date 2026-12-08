@@ -9,10 +9,22 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+fs4 = "1"
+futures-util = "0.3"
+libc = "0.2"
+reqwest = { version = "0.13", features = ["stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["process", "io-util", "net", "rt", "macros", "time"] }
+tokio = { version = "1", features = ["process", "io-util", "net", "rt", "macros", "time", "fs", "sync"] }
+
+[features]
+# In-process HTTP server for tests, also used by hatvert-service tests.
+testserver = []
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
